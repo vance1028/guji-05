@@ -1,7 +1,10 @@
 // Package workflow walks the tickets through the run of steps.
 //
 // A step is done at a bench, and a bench holds one volume at a time. Occupying a
-// bench hands back a release that puts the bench back into the pool.
+// bench hands back a release, and that release has to run before the next volume
+// is picked up: a release that only runs when the whole batch is finished keeps
+// every bench busy for the rest of the batch, and the workshop runs out of
+// benches after the first few volumes.
 package workflow
 
 import (
@@ -172,8 +175,21 @@ func (s *Service) Worksheet(ticketID string) (*plan.Plan, error) {
 	return sheet, nil
 }
 
-// walkOne walks one step of one ticket on a bench the caller has already taken.
+// walkOne walks one step of one ticket.
+//
+// The bench is taken for this one step and let go before the function returns, so
+// a caller that walks several steps in a row never holds two benches at once.
 func (s *Service) walkOne(ticket *model.Ticket, volume model.Volume, step model.Step) error {
+	bench, err := s.benchFor(step)
+	if err != nil {
+		return err
+	}
+	release, err := s.occupy(bench.ID, ticket.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	if sheets := plan.SheetsFor(step, volume.Grade, volume.Leaves); sheets > 0 {
 		if err := s.store.TakeSheets(ticket.PaperCode, sheets); err != nil {
 			return err
@@ -222,16 +238,6 @@ func (s *Service) Advance(ticketID string) (*model.Ticket, error) {
 	if err != nil {
 		return nil, err
 	}
-	bench, err := s.benchFor(step)
-	if err != nil {
-		return nil, err
-	}
-	release, err := s.occupy(bench.ID, ticket.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
 	if err := s.walkOne(ticket, volume, step); err != nil {
 		return nil, err
 	}
@@ -260,7 +266,9 @@ type RunResult struct {
 
 // Run walks one ticket forward by up to steps steps.
 //
-// The run stops at the first step it cannot walk and reports how far it came.
+// Every step lets its bench go before the next one is picked up, so a run of any
+// length only ever needs one bench at a time. The run stops at the first step it
+// cannot walk and reports how far it came.
 func (s *Service) Run(ticketID string, steps int) (RunResult, error) {
 	result := RunResult{TicketID: ticketID, Asked: steps, Steps: make([]model.Step, 0)}
 	if steps <= 0 {
@@ -279,20 +287,6 @@ func (s *Service) Run(ticketID string, steps int) (RunResult, error) {
 			}
 			break
 		}
-		bench, err := s.benchFor(step)
-		if err != nil {
-			result.Code = errs.CodeOf(err)
-			result.Detail = errs.DetailOf(err)
-			break
-		}
-		release, err := s.occupy(bench.ID, ticket.ID)
-		if err != nil {
-			result.Code = errs.CodeOf(err)
-			result.Detail = errs.DetailOf(err)
-			break
-		}
-		defer release()
-
 		if err := s.walkOne(ticket, volume, step); err != nil {
 			result.Code = errs.CodeOf(err)
 			result.Detail = errs.DetailOf(err)
